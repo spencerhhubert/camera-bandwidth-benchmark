@@ -1,5 +1,5 @@
 import threading
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, jsonify, render_template_string, request, send_file
 
 from .bench import DEFAULT_CAPTURE_DURATION_SEC
 from .db import connect, init_db
@@ -55,6 +55,17 @@ HTML = """
   .cam-chip b { color: #ccc; }
   .bw-bar-wrap { display: inline-flex; align-items: center; gap: 6px; }
   .bw-bar { display: inline-block; height: 7px; border-radius: 2px; min-width: 2px; vertical-align: middle; }
+  .snap-thumb { width: 120px; height: auto; border-radius: 2px; border: 1px solid #2a2a2a;
+                cursor: pointer; display: block; }
+  .snap-thumb:hover { border-color: #00ff88; }
+  .mixed-tag { background: #0d1a12; border-color: #1a3325; color: #00cc66; }
+  #lightbox { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.92);
+              align-items: center; justify-content: center; z-index: 1000; cursor: pointer; }
+  #lightbox.open { display: flex; }
+  #lightbox img { max-width: 92vw; max-height: 92vh; border-radius: 3px; box-shadow: 0 0 60px #000; }
+  #lightbox-label { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+                    background: #111; border: 1px solid #333; padding: 6px 16px; border-radius: 3px;
+                    font-size: 0.78rem; color: #aaa; pointer-events: none; }
 </style>
 </head>
 <body>
@@ -83,6 +94,23 @@ HTML = """
 </div>
 
 <div id="report"><p class="no-data">No run selected. Run a benchmark or select a previous run.</p></div>
+
+<div id="lightbox" onclick="closeLightbox()">
+  <img id="lightbox-img" src="" alt="">
+  <div id="lightbox-label"></div>
+</div>
+
+<script>
+function openLightbox(src, label) {
+  document.getElementById('lightbox-img').src = src;
+  document.getElementById('lightbox-label').textContent = label;
+  document.getElementById('lightbox').classList.add('open');
+}
+function closeLightbox() {
+  document.getElementById('lightbox').classList.remove('open');
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLightbox(); });
+</script>
 
 <script>
 let pollTimer = null;
@@ -185,6 +213,13 @@ function fmtBwPct(mbps, speedMbps) {
   return `<span class="bw-bar-wrap"><span class="bw-bar" style="width:${barW}px;background:${barColor}"></span><span class="${cls}">${pct.toFixed(1)}%</span></span>`;
 }
 
+function snapCell(r, labelStr) {
+  if (!r.has_snapshot) return '<span style="color:#333">—</span>';
+  const safe = labelStr.replace(/'/g, "\\'");
+  return `<img class="snap-thumb" src="/api/snapshots/${r.id}" loading="lazy"
+    onclick="openLightbox('/api/snapshots/${r.id}', '${safe}')">`;
+}
+
 function renderReport(data) {
   if (!data.cameras || data.cameras.length === 0) {
     document.getElementById('report').innerHTML = '<p class="no-data">No data in this run.</p>';
@@ -193,12 +228,18 @@ function renderReport(data) {
 
   const camById = Object.fromEntries(data.cameras.map(c => [c.id, c]));
 
-  // Group results by config (fmt+res+fps)
-  const configs = new Map();
+  // Separate uniform configs from mixed (per-camera) configs
+  const uniformGroups = new Map();
+  const mixedGroups   = new Map();
   for (const r of data.results) {
-    const key = `${r.pixel_format} ${r.width}x${r.height} @ ${r.requested_fps}fps`;
-    if (!configs.has(key)) configs.set(key, { key, fmt: r.pixel_format, w: r.width, h: r.height, fps: r.requested_fps, rows: [] });
-    configs.get(key).rows.push(r);
+    if (r.config_label) {
+      if (!mixedGroups.has(r.config_label)) mixedGroups.set(r.config_label, []);
+      mixedGroups.get(r.config_label).push(r);
+    } else {
+      const key = `${r.pixel_format} ${r.width}x${r.height} @ ${r.requested_fps}fps`;
+      if (!uniformGroups.has(key)) uniformGroups.set(key, { key, fmt: r.pixel_format, w: r.width, h: r.height, fps: r.requested_fps, rows: [] });
+      uniformGroups.get(key).rows.push(r);
+    }
   }
 
   let html = '';
@@ -217,32 +258,65 @@ function renderReport(data) {
     html += `<p style="font-size:0.75rem;color:#555;margin-bottom:16px">capture duration: ${data.duration_sec}s per config</p>`;
   }
 
-  // Results table
-  html += '<h2>Results — all cameras running simultaneously per config</h2>';
-  html += '<table>';
-  html += '<tr><th>Config</th><th>Camera</th><th>Actual fps</th><th>Throughput (Mbps)</th><th>% of port</th><th>Frames</th><th>Dropped</th><th>Error</th></tr>';
-
-  for (const cfg of configs.values()) {
-    const label = `<span class="tag">${cfg.fmt}</span> ${cfg.w}x${cfg.h} @ ${cfg.fps}fps`;
-    cfg.rows.forEach((r, i) => {
-      const cam = camById[r.camera_id];
-      const camCell = cam ? `${cam.card_name} <span class="tag">${cam.usb_path}</span>` : r.camera_id;
-      const speedMbps = cam ? cam.usb_speed_mbps : null;
-      html += `<tr>
-        <td>${i === 0 ? label : ''}</td>
-        <td>${camCell}</td>
-        <td>${fmtFps(r.actual_fps, cfg.fps)}</td>
-        <td>${fmtMbps(r.throughput_mbps)}</td>
-        <td>${fmtBwPct(r.throughput_mbps, speedMbps)}</td>
-        <td>${r.frames_captured ?? '—'}</td>
-        <td class="${r.frames_dropped > 0 ? 'warn' : ''}">${r.frames_dropped ?? '—'}</td>
-        <td>${r.error ? '<span class="bad">' + r.error + '</span>' : ''}</td>
-      </tr>`;
-    });
-    html += '<tr style="height:6px"><td colspan="8"></td></tr>';
+  // ── Uniform configs ──────────────────────────────────────────────────────
+  if (uniformGroups.size) {
+    html += '<h2>Results — all cameras running simultaneously per config</h2>';
+    html += '<table>';
+    html += '<tr><th>Config</th><th>Camera</th><th>Snapshot</th><th>Actual fps</th><th>Throughput (Mbps)</th><th>% of port</th><th>Frames</th><th>Dropped</th><th>Error</th></tr>';
+    for (const cfg of uniformGroups.values()) {
+      const label = `<span class="tag">${cfg.fmt}</span> ${cfg.w}x${cfg.h} @ ${cfg.fps}fps`;
+      cfg.rows.forEach((r, i) => {
+        const cam = camById[r.camera_id];
+        const camCell = cam ? `${cam.card_name} <span class="tag">${cam.usb_path}</span>` : r.camera_id;
+        const speedMbps = cam ? cam.usb_speed_mbps : null;
+        const snapLbl = `${cam ? cam.card_name : r.camera_id} — ${cfg.fmt} ${cfg.w}x${cfg.h} @ ${cfg.fps}fps`;
+        html += `<tr>
+          <td>${i === 0 ? label : ''}</td>
+          <td>${camCell}</td>
+          <td>${snapCell(r, snapLbl)}</td>
+          <td>${fmtFps(r.actual_fps, cfg.fps)}</td>
+          <td>${fmtMbps(r.throughput_mbps)}</td>
+          <td>${fmtBwPct(r.throughput_mbps, speedMbps)}</td>
+          <td>${r.frames_captured ?? '—'}</td>
+          <td class="${r.frames_dropped > 0 ? 'warn' : ''}">${r.frames_dropped ?? '—'}</td>
+          <td>${r.error ? '<span class="bad">' + r.error + '</span>' : ''}</td>
+        </tr>`;
+      });
+      html += '<tr style="height:6px"><td colspan="9"></td></tr>';
+    }
+    html += '</table>';
   }
 
-  html += '</table>';
+  // ── Mixed (per-camera) configs ───────────────────────────────────────────
+  if (mixedGroups.size) {
+    html += '<h2>Per-camera configs — each camera at its own best settings simultaneously</h2>';
+    html += '<table>';
+    html += '<tr><th>Mode</th><th>Camera</th><th>Config used</th><th>Snapshot</th><th>Actual fps</th><th>Throughput (Mbps)</th><th>% of port</th><th>Frames</th><th>Dropped</th><th>Error</th></tr>';
+    for (const [label, rows] of mixedGroups.entries()) {
+      rows.forEach((r, i) => {
+        const cam = camById[r.camera_id];
+        const camCell = cam ? `${cam.card_name} <span class="tag">${cam.usb_path}</span>` : r.camera_id;
+        const speedMbps = cam ? cam.usb_speed_mbps : null;
+        const configUsed = `<span class="tag">${r.pixel_format}</span> ${r.width}x${r.height} @ ${r.requested_fps}fps`;
+        const snapLbl = `${cam ? cam.card_name : r.camera_id} — ${label} (${r.pixel_format} ${r.width}x${r.height} @ ${r.requested_fps}fps)`;
+        html += `<tr>
+          <td>${i === 0 ? `<span class="tag mixed-tag">${label}</span>` : ''}</td>
+          <td>${camCell}</td>
+          <td>${configUsed}</td>
+          <td>${snapCell(r, snapLbl)}</td>
+          <td>${fmtFps(r.actual_fps, r.requested_fps)}</td>
+          <td>${fmtMbps(r.throughput_mbps)}</td>
+          <td>${fmtBwPct(r.throughput_mbps, speedMbps)}</td>
+          <td>${r.frames_captured ?? '—'}</td>
+          <td class="${r.frames_dropped > 0 ? 'warn' : ''}">${r.frames_dropped ?? '—'}</td>
+          <td>${r.error ? '<span class="bad">'+r.error+'</span>' : ''}</td>
+        </tr>`;
+      });
+      html += '<tr style="height:6px"><td colspan="10"></td></tr>';
+    }
+    html += '</table>';
+  }
+
   document.getElementById('report').innerHTML = html;
 }
 
@@ -298,11 +372,26 @@ def api_run(run_id: int):
     cameras = conn.execute("SELECT * FROM cameras WHERE run_id=?", (run_id,)).fetchall()
     results = conn.execute("SELECT * FROM results WHERE run_id=?", (run_id,)).fetchall()
     conn.close()
+    results_out = []
+    for r in results:
+        d = dict(r)
+        d["has_snapshot"] = bool(d.pop("snapshot_path", None))
+        results_out.append(d)
     return jsonify({
         "duration_sec": dict(run).get("duration_sec") if run else None,
         "cameras": [dict(c) for c in cameras],
-        "results": [dict(r) for r in results],
+        "results": results_out,
     })
+
+
+@app.route("/api/snapshots/<int:result_id>")
+def api_snapshot(result_id: int):
+    conn = connect()
+    row = conn.execute("SELECT snapshot_path FROM results WHERE id=?", (result_id,)).fetchone()
+    conn.close()
+    if not row or not row["snapshot_path"]:
+        return ("not found", 404)
+    return send_file(row["snapshot_path"], mimetype="image/jpeg")
 
 
 @app.route("/api/status")
@@ -314,15 +403,19 @@ def api_status():
     })
 
 
-@app.route("/api/run", methods=["POST"])
-def api_run_post():
+@app.route("/api/trigger", methods=["GET"])
+def api_trigger_get():
+    """Trigger a run via GET — e.g. curl http://host:7777/api/trigger?duration_sec=5"""
     if _benchmark_state["running"]:
         return jsonify({"error": "already running"}), 409
+    duration_sec = float(request.args.get("duration_sec") or DEFAULT_CAPTURE_DURATION_SEC)
+    device_paths_raw = request.args.get("device_paths")
+    device_paths: list[str] | None = device_paths_raw.split(",") if device_paths_raw else None
+    _start_run(device_paths=device_paths, duration_sec=duration_sec)
+    return jsonify({"ok": True, "duration_sec": duration_sec})
 
-    body = request.get_json(silent=True) or {}
-    device_paths: list[str] | None = body.get("device_paths") or None
-    duration_sec: float = float(body.get("duration_sec") or DEFAULT_CAPTURE_DURATION_SEC)
 
+def _start_run(device_paths: list[str] | None, duration_sec: float) -> None:
     def _progress_cb(done: int, total: int, fmt: str, w: int, h: int, fps: float) -> None:
         pct = int(done / total * 100) if total else 0
         msg = f"{fmt} {w}x{h} @ {fps}fps ({done}/{total})" if fmt else f"done ({done}/{total})"
@@ -341,6 +434,16 @@ def api_run_post():
             _benchmark_state["progress"] = None
 
     threading.Thread(target=_run, daemon=True).start()
+
+
+@app.route("/api/run", methods=["POST"])
+def api_run_post():
+    if _benchmark_state["running"]:
+        return jsonify({"error": "already running"}), 409
+    body = request.get_json(silent=True) or {}
+    device_paths: list[str] | None = body.get("device_paths") or None
+    duration_sec: float = float(body.get("duration_sec") or DEFAULT_CAPTURE_DURATION_SEC)
+    _start_run(device_paths=device_paths, duration_sec=duration_sec)
     return jsonify({"ok": True})
 
 

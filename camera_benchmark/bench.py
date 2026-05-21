@@ -1,6 +1,6 @@
 import time
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import cv2
 
@@ -39,6 +39,8 @@ class CamResult:
     frames_dropped: int
     throughput_mbps: float | None
     error: str | None
+    snapshot_jpeg: bytes | None = field(default=None, repr=False)
+    config_label: str | None = None
 
 
 def _fourcc(fmt: str) -> int:
@@ -58,9 +60,6 @@ def _captureCam(
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
         cap.set(cv2.CAP_PROP_FPS, fps)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
-        # Don't convert to BGR — keep raw V4L2 bytes so frame.nbytes reflects
-        # actual USB wire size (compressed MJPEG or raw YUYV, not decoded BGR).
-        cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
 
         if not cap.isOpened():
             out.append(CamResult(camera_id, fmt, w, h, fps, None, 0, 0, None, "failed to open"))
@@ -68,6 +67,18 @@ def _captureCam(
 
         for _ in range(WARMUP_FRAMES):
             cap.read()
+
+        # Grab snapshot as BGR before disabling RGB conversion
+        snapshot_jpeg: bytes | None = None
+        ok_snap, snap_frame = cap.read()
+        if ok_snap and snap_frame is not None:
+            ok_enc, buf = cv2.imencode('.jpg', snap_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if ok_enc:
+                snapshot_jpeg = bytes(buf)
+
+        # Don't convert to BGR — keep raw V4L2 bytes so frame.nbytes reflects
+        # actual USB wire size (compressed MJPEG or raw YUYV, not decoded BGR).
+        cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
 
         frames = 0
         dropped = 0
@@ -95,6 +106,7 @@ def _captureCam(
             frames_dropped=dropped,
             throughput_mbps=(total_bytes * 8 / 1e6) / duration if duration > 0 and total_bytes > 0 else None,
             error=None,
+            snapshot_jpeg=snapshot_jpeg,
         ))
     except Exception as e:
         out.append(CamResult(camera_id, fmt, w, h, fps, None, 0, 0, None, str(e)))
@@ -112,6 +124,23 @@ def benchmarkConfig(
     threads = [
         threading.Thread(target=_captureCam, args=(cam, cam_id, fmt, w, h, fps, duration_sec, results))
         for cam, cam_id in cameras
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
+
+
+def benchmarkMixedConfig(
+    cameras_with_configs: list[tuple[CameraInfo, int, str, int, int, float]],
+    duration_sec: float = DEFAULT_CAPTURE_DURATION_SEC,
+) -> list[CamResult]:
+    """Open all cameras simultaneously, each at its own (fmt, w, h, fps)."""
+    results: list[CamResult] = []
+    threads = [
+        threading.Thread(target=_captureCam, args=(cam, cam_id, fmt, w, h, fps, duration_sec, results))
+        for cam, cam_id, fmt, w, h, fps in cameras_with_configs
     ]
     for t in threads:
         t.start()

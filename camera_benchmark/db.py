@@ -2,6 +2,7 @@ import sqlite3
 from pathlib import Path
 
 DB_PATH = Path(__file__).parent.parent / "benchmark.db"
+SNAPSHOTS_DIR = Path(__file__).parent.parent / "snapshots"
 
 
 def connect() -> sqlite3.Connection:
@@ -11,6 +12,7 @@ def connect() -> sqlite3.Connection:
 
 
 def init_db() -> None:
+    SNAPSHOTS_DIR.mkdir(exist_ok=True)
     with connect() as conn:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS runs (
@@ -47,13 +49,17 @@ def init_db() -> None:
                 frames_captured INTEGER,
                 frames_dropped  INTEGER,
                 throughput_mbps REAL,
-                error           TEXT
+                error           TEXT,
+                snapshot_path   TEXT,
+                config_label    TEXT
             );
         """)
         # Migrate existing databases that lack the new columns.
         for ddl in [
             "ALTER TABLE runs ADD COLUMN duration_sec REAL",
             "ALTER TABLE cameras ADD COLUMN usb_speed_mbps INTEGER",
+            "ALTER TABLE results ADD COLUMN snapshot_path TEXT",
+            "ALTER TABLE results ADD COLUMN config_label TEXT",
         ]:
             try:
                 conn.execute(ddl)
