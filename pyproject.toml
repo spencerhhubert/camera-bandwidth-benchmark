@@ -1,0 +1,13 @@
+[project]
+name = "camera-bandwidth-benchmark"
+version = "0.1.0"
+description = "Camera bandwidth benchmark for Orange Pi"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "flask>=3.1.3",
+    "opencv-python-headless>=4.13.0",
+]
+
+[project.scripts]
+benchmark = "camera_benchmark.main:main"
